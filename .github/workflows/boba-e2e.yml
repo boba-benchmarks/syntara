@@ -68,12 +68,20 @@ jobs:
         run: make certs-generate
         working-directory: backend
 
-      # The runner has no systemd user session, so rootless Podman cannot use
-      # the systemd cgroup manager for build steps.
-      - name: Use cgroupfs for rootless Podman
+      # This runner has no systemd user session, so rootless Podman uses the
+      # cgroupfs manager, and container name lookups need Podman's DNS plugin.
+      - name: Prepare rootless Podman
         run: |
+          . /etc/os-release && echo "$PRETTY_NAME"
+          podman version --format '{{.Client.Version}}'
+          backend=$(podman info --format '{{.Host.NetworkBackend}}' 2>/dev/null || echo cni)
+          echo "network backend: $backend"
+          if [ "$backend" = netavark ]; then dns=aardvark-dns; else dns=golang-github-containernetworking-plugin-dnsname; fi
+          if ! dpkg -s "$dns" >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "$dns"
+          fi
           mkdir -p ~/.config/containers
-          cat ~/.config/containers/containers.conf 2>/dev/null || true
           printf '[engine]\ncgroup_manager = "cgroupfs"\n' > ~/.config/containers/containers.conf
 
       - name: Start services with podman-compose
