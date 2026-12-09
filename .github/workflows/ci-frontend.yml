@@ -553,7 +553,7 @@ jobs:
           )
         )
       )
-    runs-on: ubuntu-latest-8-cores
+    runs-on: coldtea-boba
     timeout-minutes: 120
     # Job-level concurrency ensures only the latest commit runs this expensive test.
     # When a new commit is pushed, any in-progress E2E run from the prior commit is cancelled.
@@ -637,6 +637,24 @@ jobs:
         run: make certs-generate
         working-directory: backend
 
+      # This runner starts without a systemd user session (GitHub's runners
+      # have one). Start one so rootless Podman gets its runtime dir and bus,
+      # and keep cgroupfs in case the session cannot start.
+      - name: Prepare rootless Podman
+        run: |
+          uid=$(id -u)
+          echo "pid 1: $(ps -p 1 -o comm=)"
+          sudo loginctl enable-linger "$uid" || true
+          for _ in $(seq 1 20); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          if [ -S "/run/user/$uid/bus" ]; then
+            echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+          else
+            echo "no systemd user session for $uid"
+          fi
+          mkdir -p ~/.config/containers
+          printf '[engine]\ncgroup_manager = "cgroupfs"\n' > ~/.config/containers/containers.conf
+
       - name: Start services with podman-compose
         timeout-minutes: 20
         env:
@@ -672,6 +690,10 @@ jobs:
             podman inspect --format='{{json .State.Health}}' "$container" 2>/dev/null || true
             return 1
           }
+
+          # Boba keeps the machine a run set up, so remove a stack left from
+          # the last run before starting a new one.
+          $COMPOSE down -v || true
 
           # Build locally-built images
           $COMPOSE build syntara syntara-ui mcp-server
@@ -729,36 +751,43 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Using Playwright version: ${VERSION}"
 
-      - name: Run E2E tests in Playwright container
+      - name: Install Playwright browsers
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Set E2E environment
         env:
-          PLAYWRIGHT_VERSION: ${{ steps.playwright-version.outputs.version }}
-          E2E_PASSWORD: ${{ env.SYNTARA_E2E_PASSWORD }}
           # Enable Currents reporting only for scheduled daily runs or when manually enabled
           CURRENTS_PROJECT_ID: ${{ (github.event_name == 'schedule' || inputs.enable_currents) && secrets.CURRENTS_PROJECT_ID || '' }}
           CURRENTS_RECORD_KEY: ${{ (github.event_name == 'schedule' || inputs.enable_currents) && secrets.CURRENTS_RECORD_KEY || '' }}
           CURRENTS_API_KEY: ${{ (github.event_name == 'schedule' || inputs.enable_currents) && secrets.CURRENTS_API_KEY || '' }}
         run: |
-          podman run --rm \
-            --network host \
-            -v "$PWD/frontend:/work:z" \
-            -w /work/packages/syntara-ui \
-            -e SYNTARA_E2E_SKIP_WEB_SERVER=1 \
-            -e SYNTARA_E2E_BASE_URL=http://localhost:8080 \
-            -e SYNTARA_E2E_PASSWORD="${E2E_PASSWORD}" \
-            -e SYNTARA_XFAIL_SOURCE=https://raw.githubusercontent.com/syntara-orchestration/syntara-ci/refs/heads/main/ \
-            -e CURRENTS_PROJECT_ID="${CURRENTS_PROJECT_ID}" \
-            -e CURRENTS_RECORD_KEY="${CURRENTS_RECORD_KEY}" \
-            -e CURRENTS_API_KEY="${CURRENTS_API_KEY}" \
-            -e HOME=/tmp \
-            "mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-jammy" \
-            bash -c "cd /work && npm ci && cd packages/syntara-ui && npm run e2e -- --timeout 120000"
+          {
+            echo "SYNTARA_E2E_SKIP_WEB_SERVER=1"
+            echo "SYNTARA_E2E_BASE_URL=http://localhost:8080"
+            echo "SYNTARA_XFAIL_SOURCE=https://raw.githubusercontent.com/syntara-orchestration/syntara-ci/refs/heads/main/"
+            echo "CURRENTS_PROJECT_ID=${CURRENTS_PROJECT_ID}"
+            echo "CURRENTS_RECORD_KEY=${CURRENTS_RECORD_KEY}"
+            echo "CURRENTS_API_KEY=${CURRENTS_API_KEY}"
+          } >> "$GITHUB_ENV"
+
+      # The Playwright container did not pass CI through, so the suite ran with
+      # the local defaults (no retries); env -u CI keeps those settings.
+      - name: Run E2E tests on Boba
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: frontend/packages/syntara-ui
+          command: env -u CI npx playwright test
+          playwright-args: --timeout 120000
 
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: playwright-report-compose
-          path: frontend/packages/syntara-ui/playwright-report
+          path: ${{ runner.temp }}/boba-report
           if-no-files-found: ignore
           retention-days: 7
 
