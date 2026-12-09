@@ -68,6 +68,14 @@ jobs:
         run: make certs-generate
         working-directory: backend
 
+      # The runner has no systemd user session, so rootless Podman cannot use
+      # the systemd cgroup manager for build steps.
+      - name: Use cgroupfs for rootless Podman
+        run: |
+          mkdir -p ~/.config/containers
+          cat ~/.config/containers/containers.conf 2>/dev/null || true
+          printf '[engine]\ncgroup_manager = "cgroupfs"\n' > ~/.config/containers/containers.conf
+
       - name: Start services with podman-compose
         timeout-minutes: 20
         env:
