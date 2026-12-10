@@ -68,21 +68,27 @@ jobs:
         run: make certs-generate
         working-directory: backend
 
-      # This runner has no systemd user session, so rootless Podman uses the
-      # cgroupfs manager, and container name lookups need Podman's DNS plugin.
+      # This runner starts without a systemd user session (GitHub's runners
+      # have one). Start one so rootless Podman gets its runtime dir and bus,
+      # and keep cgroupfs in case the session cannot start.
       - name: Prepare rootless Podman
         run: |
-          . /etc/os-release && echo "$PRETTY_NAME"
-          podman version --format '{{.Client.Version}}'
-          backend=$(podman info --format '{{.Host.NetworkBackend}}' 2>/dev/null || echo cni)
-          echo "network backend: $backend"
-          if [ "$backend" = netavark ]; then dns=aardvark-dns; else dns=golang-github-containernetworking-plugin-dnsname; fi
-          if ! dpkg -s "$dns" >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq "$dns"
+          uid=$(id -u)
+          echo "pid 1: $(ps -p 1 -o comm=)"
+          sudo loginctl enable-linger "$uid" || true
+          for _ in $(seq 1 20); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          if [ -S "/run/user/$uid/bus" ]; then
+            echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+          else
+            echo "no systemd user session for $uid"
           fi
           mkdir -p ~/.config/containers
           printf '[engine]\ncgroup_manager = "cgroupfs"\n' > ~/.config/containers/containers.conf
+          # benchmark-only diagnostics
+          env | grep -E '^(XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)=' || true
+          podman version --format '{{.Client.Version}}'
+          dpkg -l aardvark-dns netavark slirp4netns passt 2>/dev/null | grep '^ii' || true
 
       - name: Start services with podman-compose
         timeout-minutes: 20
@@ -222,6 +228,13 @@ jobs:
       - name: Show service logs on failure
         if: failure()
         run: |
+          # benchmark-only diagnostics
+          podman network ls || true
+          podman network inspect syntara-ci_default || true
+          pgrep -a aardvark || echo "no aardvark-dns process"
+          podman exec syntara-ci_database_1 cat /etc/resolv.conf || true
+          podman exec syntara-ci_temporal_1 cat /etc/resolv.conf || true
+          podman exec syntara-ci_temporal_1 nslookup database || true
           uvx podman-compose -p syntara-ci --profile telemetry-e2e logs \
             database temporal syntara temporal-worker temporal-background-worker mcp-server mock-segment syntara-ui
 
