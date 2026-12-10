@@ -553,7 +553,7 @@ jobs:
           )
         )
       )
-    runs-on: ubuntu-latest-8-cores
+    runs-on: coldtea-boba
     timeout-minutes: 120
     # Job-level concurrency ensures only the latest commit runs this expensive test.
     # When a new commit is pushed, any in-progress E2E run from the prior commit is cancelled.
@@ -729,36 +729,99 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Using Playwright version: ${VERSION}"
 
-      - name: Run E2E tests in Playwright container
+      - name: Install Playwright browsers
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Set E2E environment
         env:
-          PLAYWRIGHT_VERSION: ${{ steps.playwright-version.outputs.version }}
-          E2E_PASSWORD: ${{ env.SYNTARA_E2E_PASSWORD }}
           # Enable Currents reporting only for scheduled daily runs or when manually enabled
           CURRENTS_PROJECT_ID: ${{ (github.event_name == 'schedule' || inputs.enable_currents) && secrets.CURRENTS_PROJECT_ID || '' }}
           CURRENTS_RECORD_KEY: ${{ (github.event_name == 'schedule' || inputs.enable_currents) && secrets.CURRENTS_RECORD_KEY || '' }}
           CURRENTS_API_KEY: ${{ (github.event_name == 'schedule' || inputs.enable_currents) && secrets.CURRENTS_API_KEY || '' }}
         run: |
-          podman run --rm \
-            --network host \
-            -v "$PWD/frontend:/work:z" \
-            -w /work/packages/syntara-ui \
-            -e SYNTARA_E2E_SKIP_WEB_SERVER=1 \
-            -e SYNTARA_E2E_BASE_URL=http://localhost:8080 \
-            -e SYNTARA_E2E_PASSWORD="${E2E_PASSWORD}" \
-            -e SYNTARA_XFAIL_SOURCE=https://raw.githubusercontent.com/syntara-orchestration/syntara-ci/refs/heads/main/ \
-            -e CURRENTS_PROJECT_ID="${CURRENTS_PROJECT_ID}" \
-            -e CURRENTS_RECORD_KEY="${CURRENTS_RECORD_KEY}" \
-            -e CURRENTS_API_KEY="${CURRENTS_API_KEY}" \
-            -e HOME=/tmp \
-            "mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-jammy" \
-            bash -c "cd /work && npm ci && cd packages/syntara-ui && npm run e2e -- --timeout 120000"
+          {
+            echo "SYNTARA_E2E_SKIP_WEB_SERVER=1"
+            echo "SYNTARA_E2E_BASE_URL=http://localhost:8080"
+            echo "SYNTARA_XFAIL_SOURCE=https://raw.githubusercontent.com/syntara-orchestration/syntara-ci/refs/heads/main/"
+            echo "CURRENTS_PROJECT_ID=${CURRENTS_PROJECT_ID}"
+            echo "CURRENTS_RECORD_KEY=${CURRENTS_RECORD_KEY}"
+            echo "CURRENTS_API_KEY=${CURRENTS_API_KEY}"
+          } >> "$GITHUB_ENV"
+
+      # Boba runs tests on several machines at once, so tests that rely on data an earlier test file created need that data seeded up front.
+      - name: Seed a finished workflow run
+        timeout-minutes: 5
+        env:
+          SEED_API: http://localhost:8080/api/v1
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.request
+
+          api = os.environ["SEED_API"]
+
+          def call(method, path, data=None, token=None):
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              body = None if data is None else json.dumps(data).encode()
+              req = urllib.request.Request(api + path, data=body, method=method, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read() or b"null")
+              except urllib.error.HTTPError as err:
+                  raise SystemExit(f"{method} {path} returned {err.code}: {err.read()[:300]!r}")
+
+          token = call("POST", "/auth/login",
+                       {"username": "admin", "password": os.environ["SYNTARA_E2E_PASSWORD"]})["access_token"]
+          projects = call("GET", "/projects?limit=100", token=token)["resources"]
+          project_id = next(p["id"] for p in projects if p["name"] == "default")
+          name = f"ci-seed-run-{os.environ['GITHUB_RUN_ID']}"
+          workflow = call("POST", "/workflows", {
+              "name": name,
+              "project_id": project_id,
+              "workflow_definition": {
+                  "schema_version": "2.0.0",
+                  "name": name,
+                  "triggers": [{"id": "trigger_manual", "type": "manual_trigger",
+                                "name": "Manual trigger", "parameters": {}}],
+                  "nodes": [{"id": "quick_wait", "type": "wait", "name": "Quick Wait",
+                             "parameters": {"duration": 1}}],
+                  "edges": [{"from": "trigger_manual", "to": "quick_wait"}],
+              },
+          }, token)
+          execution = call("POST", "/executions",
+                           {"workflow_id": workflow["id"], "trigger_node_id": "trigger_manual"}, token)
+          status = "pending"
+          for _ in range(120):
+              status = call("GET", f"/executions/{execution['id']}", token=token)["status"]
+              # A wait node shows as "paused" while it waits; stop on terminal states only.
+              if status in ("completed", "completed_with_errors", "failed", "cancelled"):
+                  break
+              time.sleep(2)
+          print(f"seed run {execution['id']}: {status}")
+          if status != "completed":
+              raise SystemExit(f"seed run ended {status}, expected completed")
+          PY
+
+      # The Playwright container did not pass CI through, so the suite ran with
+      # the local defaults (no retries); env -u CI keeps those settings.
+      - name: Run E2E tests on Boba
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: frontend/packages/syntara-ui
+          command: env -u CI npx playwright test
+          playwright-args: --timeout 120000
+          turbo: true
 
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: playwright-report-compose
-          path: frontend/packages/syntara-ui/playwright-report
+          path: ${{ runner.temp }}/boba-report
           if-no-files-found: ignore
           retention-days: 7
 
