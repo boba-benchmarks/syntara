@@ -68,28 +68,6 @@ jobs:
         run: make certs-generate
         working-directory: backend
 
-      # This runner starts without a systemd user session (GitHub's runners
-      # have one). Start one so rootless Podman gets its runtime dir and bus,
-      # and keep cgroupfs in case the session cannot start.
-      - name: Prepare rootless Podman
-        run: |
-          uid=$(id -u)
-          echo "pid 1: $(ps -p 1 -o comm=)"
-          sudo loginctl enable-linger "$uid" || true
-          for _ in $(seq 1 20); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
-          if [ -S "/run/user/$uid/bus" ]; then
-            echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
-            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
-          else
-            echo "no systemd user session for $uid"
-          fi
-          mkdir -p ~/.config/containers
-          printf '[engine]\ncgroup_manager = "cgroupfs"\n' > ~/.config/containers/containers.conf
-          # benchmark-only diagnostics
-          env | grep -E '^(XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS)=' || true
-          podman version --format '{{.Client.Version}}'
-          dpkg -l aardvark-dns netavark slirp4netns passt 2>/dev/null | grep '^ii' || true
-
       - name: Start services with podman-compose
         timeout-minutes: 20
         env:
