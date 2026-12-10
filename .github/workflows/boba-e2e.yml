@@ -248,7 +248,8 @@ jobs:
           status = "pending"
           for _ in range(120):
               status = call("GET", f"/executions/{execution['id']}", token=token)["status"]
-              if status not in ("pending", "running"):
+              # A wait node shows as "paused" while it waits; stop on terminal states only.
+              if status in ("completed", "completed_with_errors", "failed", "cancelled"):
                   break
               time.sleep(2)
           print(f"seed run {execution['id']}: {status}")
