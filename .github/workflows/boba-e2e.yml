@@ -126,6 +126,10 @@ jobs:
             return 1
           }
 
+          # Boba keeps the machine a run set up, so remove a stack left from
+          # the last run before starting a new one.
+          $COMPOSE down -v || true
+
           # Build locally-built images
           $COMPOSE build syntara syntara-ui mcp-server
 
