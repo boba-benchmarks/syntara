@@ -129,6 +129,18 @@ jobs:
           # Boba keeps the machine a run set up, so remove a stack left from
           # the last run before starting a new one.
           $COMPOSE down -v || true
+          # A kept machine can also hold that stack's network run state, so a
+          # name like `database` still resolves to the old container's address.
+          # Clear it once no container is left.
+          uid=$(id -u)
+          for d in "/tmp/containers-user-$uid" "/run/user/$uid"; do
+            # benchmark-only diagnostics
+            [ -d "$d/containers/networks" ] && { echo "network run state in $d:"; ls "$d/containers/networks" "$d/containers/networks/aardvark-dns" 2>/dev/null || true; }
+          done
+          if [ -z "$(podman ps -aq)" ]; then
+            pkill -x aardvark-dns || true
+            rm -rf "/tmp/containers-user-$uid/containers/networks" "/run/user/$uid/containers/networks"
+          fi
 
           # Build locally-built images
           $COMPOSE build syntara syntara-ui mcp-server
